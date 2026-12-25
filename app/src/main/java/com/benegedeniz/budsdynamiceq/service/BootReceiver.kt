@@ -3,7 +3,7 @@ package com.benegedeniz.budsdynamiceq.service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.os.Build
+import android.util.Log
 import com.benegedeniz.budsdynamiceq.util.PermissionManager
 
 class BootReceiver : BroadcastReceiver() {
@@ -13,14 +13,19 @@ class BootReceiver : BroadcastReceiver() {
             val startOnBoot = prefs.getBoolean("start_on_boot", false)
             val hasSavedDevice = prefs.getString("saved_mac_address", null) != null
 
-            if (startOnBoot && hasSavedDevice && PermissionManager.hasRequiredPermissions(context)) {
-                val serviceIntent = Intent(context, BudsService::class.java)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.startForegroundService(serviceIntent)
-                } else {
-                    context.startService(serviceIntent)
+            // BLUETOOTH_CONNECT only, and never let a refused background
+            // FGS start crash the receiver.
+            if (startOnBoot && hasSavedDevice &&
+                PermissionManager.hasBluetoothConnectPermission(context)
+            ) {
+                if (!PermissionManager.startBudsService(context)) {
+                    Log.w(TAG, "Boot FGS start refused; will retry on ACL connect / app open.")
                 }
             }
         }
+    }
+
+    companion object {
+        private const val TAG = "BootReceiver"
     }
 }

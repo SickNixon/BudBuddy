@@ -275,12 +275,7 @@ class BudsViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun startService() {
         val app = getApplication<Application>()
-        val serviceIntent = android.content.Intent(app, com.benegedeniz.budsdynamiceq.service.BudsService::class.java)
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-            app.startForegroundService(serviceIntent)
-        } else {
-            app.startService(serviceIntent)
-        }
+        com.benegedeniz.budsdynamiceq.util.PermissionManager.startBudsService(app)
     }
 
     private fun stopService() {

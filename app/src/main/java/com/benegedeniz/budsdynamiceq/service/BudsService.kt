@@ -86,7 +86,8 @@ class BudsService : Service() {
 
         notificationManagerHelper = NotificationManagerHelper(this)
         notificationManagerHelper.createNotificationChannel()
-        startForeground(1, notificationManagerHelper.buildNotification(
+        try {
+            startForeground(1, notificationManagerHelper.buildNotification(
             titleText = getString(R.string.connecting_97), 
             ruleNcText = getString(R.string.waiting_for_connection), 
             hardwareNcText = "", 
@@ -96,7 +97,15 @@ class BudsService : Service() {
             isRWorn = false,
             isConnected = false,
             toggleButtonText = ""
-        ))
+            ))
+        } catch (e: Exception) {
+            // e.g. SecurityException for the connectedDevice FGS type when
+            // BLUETOOTH_CONNECT was revoked. Stop cleanly instead of
+            // crashing; the next trigger retries once permission is back.
+            Log.e(TAG, "startForeground failed, stopping service: ${e.message}")
+            stopSelf()
+            return
+        }
         
         val budsController = ServiceLocator.provideBudsController(this)
         val rulesRepository = ServiceLocator.provideRulesRepository(this)
@@ -135,20 +144,12 @@ class BudsService : Service() {
             wearStateRepo.loadActions()
         }
 
-        scope.launch {
-            delay(2000)
-            combine(
-                budsController.isConnected,
-                budsController.isConnecting
-            ) { connected, connecting ->
-                Pair(connected, connecting)
-            }.collect { (connected, connecting) ->
-                if (!connected && !connecting) {
-                    Log.i(TAG, "Not connected and not connecting, stopping service.")
-                    stopSelf()
-                }
-            }
-        }
+        // Deliberately no self-stop when disconnected. The old collector
+        // stopped the service ~2s after a failed connect, so nothing ever
+        // retried while the ACL link stayed up (single-shot auto-connect).
+        // BudsController now reconnects with backoff; ACL_DISCONNECTED
+        // pauses that loop, and the next ACL_CONNECTED / app open resumes.
+        // The service ends on explicit disconnect/forget or system kill.
 
         val gestureCoordinator = GestureCoordinator(
             scope = scope,

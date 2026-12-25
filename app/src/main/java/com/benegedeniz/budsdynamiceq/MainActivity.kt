@@ -1,8 +1,6 @@
 package com.benegedeniz.budsdynamiceq
 
 import android.content.Context
-import android.content.Intent
-import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -42,13 +40,9 @@ class MainActivity : ComponentActivity() {
         val prefs = getSharedPreferences("BudsPrefs", Context.MODE_PRIVATE)
         val hasSavedDevice = prefs.getString("saved_mac_address", null) != null
         
-        if (hasSavedDevice && PermissionManager.hasRequiredPermissions(this)) {
-            val serviceIntent = Intent(this, com.benegedeniz.budsdynamiceq.service.BudsService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(serviceIntent)
-            } else {
-                startService(serviceIntent)
-            }
+        if (hasSavedDevice && PermissionManager.hasBluetoothConnectPermission(this)) {
+            // Caught FGS start: a refusal here must not crash app launch.
+            PermissionManager.startBudsService(this)
         }
 
         setContent {
