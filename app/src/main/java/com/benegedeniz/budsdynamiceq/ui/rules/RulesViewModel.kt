@@ -17,6 +17,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import com.benegedeniz.budsdynamiceq.data.model.FitTestResult
+import com.benegedeniz.budsdynamiceq.data.model.FrankenDriveSettings
 import com.benegedeniz.budsdynamiceq.ui.state.RulesUiState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -37,6 +38,7 @@ class RulesViewModel(application: Application) : AndroidViewModel(application) {
     val customEqBands1 = budsController.customEqBands1
     val customEqBands2 = budsController.customEqBands2
     val customEqBands3 = budsController.customEqBands3
+    val frankenDrive = budsController.frankenDrive
 
     val uiState: StateFlow<RulesUiState> = combine(
         combine(
@@ -200,6 +202,18 @@ class RulesViewModel(application: Application) : AndroidViewModel(application) {
         budsController.setCustomEqBands(preset, bands)
     }
 
+    /**
+     * Moving a FrankenDrive slider means "use FrankenDrive": persist the
+     * settings, select the preset (persisted as the manual default), and
+     * send its computed 9-band curve over SPP now if connected and no rule
+     * is overriding. If disconnected, RulesCoordinator sends it on the
+     * next connect because the manual preset is FRANKEN_DRIVE.
+     */
+    fun setFrankenDrive(settings: FrankenDriveSettings) {
+        budsController.setFrankenDrive(settings)
+        setManualPreset(EqPreset.FRANKEN_DRIVE)
+    }
+
     fun setManualNoiseControl(ncMode: NoiseControlMode) {
         budsController.setManualNoiseControl(ncMode)
         
@@ -264,12 +278,7 @@ class RulesViewModel(application: Application) : AndroidViewModel(application) {
         budsController.connect(device)
         
         val app = getApplication<Application>()
-        val serviceIntent = android.content.Intent(app, com.benegedeniz.budsdynamiceq.service.BudsService::class.java)
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-            app.startForegroundService(serviceIntent)
-        } else {
-            app.startService(serviceIntent)
-        }
+        com.benegedeniz.budsdynamiceq.util.PermissionManager.startBudsService(app)
     }
 
     fun disconnect(forget: Boolean = false) {

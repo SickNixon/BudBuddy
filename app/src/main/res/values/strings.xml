@@ -310,6 +310,16 @@
 	<string name="eq_custom_1">Custom 1</string>
 	<string name="eq_custom_2">Custom 2</string>
 	<string name="eq_custom_3">Custom 3</string>
+	<string name="eq_franken_drive">FrankenDrive</string>
+	<string name="franken_drive_title">FrankenDrive</string>
+	<string name="franken_drive_desc">Subdrive, PureDrive and PureBoost mapped onto the buds\' 9-band custom EQ and sent over Bluetooth. PureBoost lifts the 8k/16k air bands.</string>
+	<string name="franken_subdrive">Subdrive</string>
+	<string name="franken_hz24">24 Hz</string>
+	<string name="franken_hz48">48 Hz</string>
+	<string name="franken_hz78">78 Hz</string>
+	<string name="franken_pure_drive">PureDrive</string>
+	<string name="franken_pure_boost">PureBoost (air)</string>
+	<string name="franken_drive_unsupported">FrankenDrive needs the 9-band custom EQ (Galaxy Buds 3 and newer). Settings are saved and will apply on a supported model.</string>
 	<string name="equalizer_adjust_hint">Adjust the sound to your taste.</string>
 	<string name="equalizer_custom_unsupported">Per-band tuning is available on Galaxy Buds 3 and newer.</string>
 	<string name="nc_default">Default</string>
