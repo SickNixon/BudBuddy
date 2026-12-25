@@ -24,6 +24,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -59,6 +60,7 @@ import com.benegedeniz.budsdynamiceq.R
 import com.benegedeniz.budsdynamiceq.data.model.CustomEqualizer
 import com.benegedeniz.budsdynamiceq.data.model.EqPreset
 import com.benegedeniz.budsdynamiceq.data.model.EqRule
+import com.benegedeniz.budsdynamiceq.data.model.FrankenDriveSettings
 import com.benegedeniz.budsdynamiceq.ui.components.PageHeader
 import com.benegedeniz.budsdynamiceq.ui.components.bounceClick
 import com.benegedeniz.budsdynamiceq.ui.components.rememberPageHeaderOverlayPadding
@@ -76,6 +78,7 @@ fun EqualizerScreen(
     val savedBands1 by viewModel.customEqBands1.collectAsState()
     val savedBands2 by viewModel.customEqBands2.collectAsState()
     val savedBands3 by viewModel.customEqBands3.collectAsState()
+    val frankenDrive by viewModel.frankenDrive.collectAsState()
     val haptic = LocalHapticFeedback.current
     val scrollState = rememberScrollState()
     val headerOverlay = rememberPageHeaderOverlayPadding()
@@ -85,7 +88,10 @@ fun EqualizerScreen(
         effectiveEqPreset(uiState.lastMatchedRule, uiState.manualPreset)
     }
     val isCustomActive = effectiveEq.isCustom
-    val slidersEnabled = uiState.isConnected && supportsCustom && isCustomActive
+    val isFrankenActive = effectiveEq == EqPreset.FRANKEN_DRIVE
+    // The band chart is only directly draggable for the stored custom
+    // slots; FrankenDrive bands are derived from its sliders below.
+    val slidersEnabled = uiState.isConnected && supportsCustom && isCustomActive && !isFrankenActive
 
     val activeCustomBands = when (effectiveEq) {
         EqPreset.CUSTOM_2 -> savedBands2
@@ -106,7 +112,9 @@ fun EqualizerScreen(
         viewModel.setCustomEqBands(effectiveEq, localBands)
     }
 
-    val displayedBands = if (isCustomActive) {
+    val displayedBands = if (isFrankenActive) {
+        frankenDrive.toBands()
+    } else if (isCustomActive) {
         localBands
     } else {
         CustomEqualizer.previewBands(effectiveEq, activeCustomBands)
@@ -191,8 +199,28 @@ fun EqualizerScreen(
                             onClick = { viewModel.setManualPreset(EqPreset.CUSTOM_3) }
                         )
                     }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        EqPresetChip(
+                            preset = EqPreset.FRANKEN_DRIVE,
+                            selected = isFrankenActive,
+                            enabled = uiState.isConnected,
+                            modifier = Modifier.weight(1f),
+                            onClick = { viewModel.setManualPreset(EqPreset.FRANKEN_DRIVE) }
+                        )
+                    }
                 }
             }
+
+            Spacer(modifier = Modifier.height(24.dp))
+
+            FrankenDriveCard(
+                settings = frankenDrive,
+                supportsCustom = supportsCustom,
+                onSettingsChange = { viewModel.setFrankenDrive(it) }
+            )
 
             Spacer(modifier = Modifier.height(16.dp))
             Text(
@@ -440,5 +468,132 @@ private fun effectiveEqPreset(lastMatchedRule: EqRule?, manualPreset: EqPreset?)
     return when {
         rulePreset == null || rulePreset == EqPreset.DEFAULT -> manualPreset ?: EqPreset.NORMAL
         else -> rulePreset
+    }
+}
+
+
+@Composable
+private fun FrankenDriveCard(
+    settings: FrankenDriveSettings,
+    supportsCustom: Boolean,
+    onSettingsChange: (FrankenDriveSettings) -> Unit
+) {
+    // Local state + debounce so a slider drag does not queue an SPP packet
+    // (and a prefs write) for every intermediate value.
+    var local by remember { mutableStateOf(settings) }
+    var lastEmitted by remember { mutableStateOf(settings) }
+
+    LaunchedEffect(settings) {
+        if (settings != lastEmitted) {
+            local = settings
+            lastEmitted = settings
+        }
+    }
+    LaunchedEffect(local) {
+        if (local != lastEmitted) {
+            delay(250)
+            lastEmitted = local
+            onSettingsChange(local)
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(24.dp))
+            .background(MaterialTheme.colorScheme.surface)
+            .padding(horizontal = 16.dp, vertical = 16.dp)
+    ) {
+        Text(
+            text = stringResource(R.string.franken_drive_title),
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = if (supportsCustom) {
+                stringResource(R.string.franken_drive_desc)
+            } else {
+                stringResource(R.string.franken_drive_unsupported)
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+
+        FrankenSlider(
+            label = stringResource(R.string.franken_subdrive),
+            value = local.subdrive,
+            onValueChange = { local = local.copy(subdrive = it) }
+        )
+        FrankenSlider(
+            label = stringResource(R.string.franken_hz24),
+            value = local.hz24,
+            onValueChange = { local = local.copy(hz24 = it) }
+        )
+        FrankenSlider(
+            label = stringResource(R.string.franken_hz48),
+            value = local.hz48,
+            onValueChange = { local = local.copy(hz48 = it) }
+        )
+        FrankenSlider(
+            label = stringResource(R.string.franken_hz78),
+            value = local.hz78,
+            onValueChange = { local = local.copy(hz78 = it) }
+        )
+        FrankenSlider(
+            label = stringResource(R.string.franken_pure_drive),
+            value = local.pureDrive,
+            onValueChange = { local = local.copy(pureDrive = it) }
+        )
+        FrankenSlider(
+            label = stringResource(R.string.franken_pure_boost),
+            value = local.pureBoost,
+            onValueChange = { local = local.copy(pureBoost = it) }
+        )
+
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = local.toBands().joinToString("  ") { CustomEqualizer.formatGain(it) },
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
+
+@Composable
+private fun FrankenSlider(
+    label: String,
+    value: Int,
+    onValueChange: (Int) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.weight(1.2f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Slider(
+            value = value.toFloat(),
+            onValueChange = { onValueChange(it.toInt().coerceIn(0, 100)) },
+            valueRange = 0f..100f,
+            steps = 99,
+            modifier = Modifier.weight(2f)
+        )
+        Text(
+            text = "$value%",
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.weight(0.6f),
+            textAlign = TextAlign.End
+        )
     }
 }

@@ -5,6 +5,7 @@ import com.benegedeniz.budsdynamiceq.bluetooth.BudsModel
 import com.benegedeniz.budsdynamiceq.data.model.EqPreset
 import com.benegedeniz.budsdynamiceq.data.model.EqRule
 import com.benegedeniz.budsdynamiceq.data.model.FitTestResult
+import com.benegedeniz.budsdynamiceq.data.model.FrankenDriveSettings
 import com.benegedeniz.budsdynamiceq.data.model.NoiseControlMode
 import com.benegedeniz.budsdynamiceq.data.model.PlacementState
 import com.benegedeniz.budsdynamiceq.gesture.QuaternionSample
@@ -68,6 +69,7 @@ class DeviceStateRepository {
     val customEqBands1 = MutableStateFlow(com.benegedeniz.budsdynamiceq.data.model.CustomEqualizer.FLAT)
     val customEqBands2 = MutableStateFlow(com.benegedeniz.budsdynamiceq.data.model.CustomEqualizer.FLAT)
     val customEqBands3 = MutableStateFlow(com.benegedeniz.budsdynamiceq.data.model.CustomEqualizer.FLAT)
+    val frankenDrive = MutableStateFlow(FrankenDriveSettings.PAT_DEFAULT)
     val manualNoiseControl = MutableStateFlow<NoiseControlMode?>(null)
     val activeNoiseControl = MutableStateFlow<NoiseControlMode?>(null)
 

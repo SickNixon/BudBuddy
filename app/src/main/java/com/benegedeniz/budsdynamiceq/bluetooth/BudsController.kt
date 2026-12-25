@@ -9,11 +9,14 @@ import android.content.Context
 import android.util.Log
 import com.benegedeniz.budsdynamiceq.data.model.EqPreset
 import com.benegedeniz.budsdynamiceq.data.model.CustomEqualizer
+import com.benegedeniz.budsdynamiceq.data.model.FrankenDriveSettings
+import com.benegedeniz.budsdynamiceq.util.PermissionManager
 import com.benegedeniz.budsdynamiceq.data.model.EqRule
 import com.benegedeniz.budsdynamiceq.data.model.NoiseControlMode
 import com.benegedeniz.budsdynamiceq.data.model.FitTestResult
 import com.benegedeniz.budsdynamiceq.data.repository.DeviceStateRepository
 import com.benegedeniz.budsdynamiceq.data.repository.SettingsRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -23,6 +26,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.channels.Channel
@@ -30,6 +34,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
 class BudsController(
     private val context: Context,
@@ -44,8 +49,20 @@ class BudsController(
     private val bluetoothManager: BluetoothManager? = context.getSystemService(BluetoothManager::class.java)
     private val bluetoothAdapter: BluetoothAdapter? = bluetoothManager?.adapter
 
-    private var socket: BluetoothSocket? = null
+    @Volatile private var socket: BluetoothSocket? = null
     private var connectionJob: Job? = null
+
+    /**
+     * Generation token for connection attempts. Every connect()/disconnect()
+     * bumps it; a job may only mutate shared state or close the shared
+     * socket while its generation is still current. This stops a stale
+     * job's finally-block from closing a newer connection's socket or
+     * clearing its isConnecting flag (the old reconnect race).
+     */
+    private val connectionGeneration = AtomicLong(0)
+
+    private fun isCurrentGeneration(generation: Long): Boolean =
+        generation == connectionGeneration.get()
     private val scope = CoroutineScope(Dispatchers.IO)
     private val packetParser = BudsPacketParser(deviceState, settingsRepo, this)
 
@@ -107,6 +124,7 @@ class BudsController(
     val customEqBands1 = deviceState.customEqBands1.asStateFlow()
     val customEqBands2 = deviceState.customEqBands2.asStateFlow()
     val customEqBands3 = deviceState.customEqBands3.asStateFlow()
+    val frankenDrive = deviceState.frankenDrive.asStateFlow()
     val manualNoiseControl = deviceState.manualNoiseControl.asStateFlow()
     val activeNoiseControl = deviceState.activeNoiseControl.asStateFlow()
 
@@ -238,14 +256,24 @@ class BudsController(
 
     @SuppressLint("MissingPermission")
     fun getPairedDevices(): List<BluetoothDevice> {
+        if (!PermissionManager.hasBluetoothConnectPermission(context)) return emptyList()
         if (bluetoothAdapter == null || !bluetoothAdapter.isEnabled) return emptyList()
         return bluetoothAdapter.bondedDevices?.toList() ?: emptyList()
     }
 
     @SuppressLint("MissingPermission")
     fun startAutoConnect() {
+        // Gate on BLUETOOTH_CONNECT only. Requiring SCAN / notification
+        // listener here made auto-connect silently die when an unrelated
+        // permission was revoked.
+        if (!PermissionManager.hasBluetoothConnectPermission(context)) {
+            Log.w(TAG, "BLUETOOTH_CONNECT not granted, skipping auto-connect.")
+            deviceState.isConnecting.value = false
+            return
+        }
         if (bluetoothAdapter == null || !bluetoothAdapter.isEnabled) {
             Log.e(TAG, "Bluetooth is not enabled or available.")
+            deviceState.isConnecting.value = false
             return
         }
 
@@ -260,8 +288,12 @@ class BudsController(
                 val target = bluetoothAdapter.getRemoteDevice(savedMac)
                 Log.i(TAG, "Auto-connecting to: ${target.address}")
                 connect(target)
+            } catch (e: SecurityException) {
+                Log.e(TAG, "Auto-connect permission denied: ${e.message}")
+                deviceState.isConnecting.value = false
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to get remote device: ${e.message}")
+                deviceState.isConnecting.value = false
             }
         } else {
             Log.w(TAG, "No saved device found. Waiting for user selection.")
@@ -270,6 +302,11 @@ class BudsController(
 
     @SuppressLint("MissingPermission")
     fun connect(device: BluetoothDevice) {
+        if (!PermissionManager.hasBluetoothConnectPermission(context)) {
+            Log.w(TAG, "BLUETOOTH_CONNECT not granted, not connecting.")
+            deviceState.isConnecting.value = false
+            return
+        }
         settingsRepo.saveMacAddress(device.address)
         deviceState.savedDeviceMac.value = device.address
         deviceState.ambientSoundVolume.value = settingsRepo.getAmbientSoundVolume(device.address)
@@ -296,100 +333,108 @@ class BudsController(
                 settingsRepo.saveDetectedModel(device.address, savedModel)
             }
         }
-        
+
         deviceState.connectedModel.value = savedModel
         deviceState.modelOverride.value = settingsRepo.getModelOverride(device.address)
 
+        // Supersede any previous attempt, and set isConnecting synchronously
+        // (not inside the launched coroutine) so a second startAutoConnect()
+        // in the same tick cannot double-start.
+        val generation = connectionGeneration.incrementAndGet()
         connectionJob?.cancel()
+        closeSocket()
+        deviceState.isConnecting.value = true
+        deviceState.isConnected.value = false
         connectionJob = scope.launch {
-            deviceState.isConnecting.value = true
-            deviceState.isConnected.value = false
-            
-            var connected = false
-            var attempts = 0
-            while (!connected && attempts < 5 && isActive) {
+            runConnectionLoop(device, generation)
+        }
+    }
+
+    /**
+     * Connect, read until the link drops, then reconnect with backoff.
+     * There is no attempt cap and the service does not stop itself: the
+     * loop ends only on explicit disconnect, ACL disconnect, Bluetooth
+     * being switched off, a permission failure, or being superseded by a
+     * newer connect() (generation token).
+     */
+    @SuppressLint("MissingPermission")
+    private suspend fun runConnectionLoop(device: BluetoothDevice, generation: Long) {
+        var failedAttempts = 0
+        try {
+            while (currentCoroutineContext().isActive && isCurrentGeneration(generation)) {
+                if (bluetoothAdapter == null || !bluetoothAdapter.isEnabled) {
+                    Log.w(TAG, "Bluetooth off, ending reconnect loop.")
+                    break
+                }
+                var localSocket: BluetoothSocket? = null
                 try {
-                    Log.d(TAG, "Attempting connection to ${device.address} (Attempt ${attempts + 1})")
-                    socket = device.createRfcommSocketToServiceRecord(BUDS_SPP_UUID)
-                    socket?.connect()
-                    connected = true
+                    if (isCurrentGeneration(generation)) {
+                        deviceState.isConnecting.value = true
+                        deviceState.isConnected.value = false
+                    }
+                    Log.d(TAG, "Attempting connection to ${device.address} (failures so far: $failedAttempts)")
+                    localSocket = device.createRfcommSocketToServiceRecord(BUDS_SPP_UUID)
+                    if (!isCurrentGeneration(generation)) {
+                        closeSocket(localSocket)
+                        break
+                    }
+                    socket = localSocket
+                    localSocket.connect()
+                    if (!isCurrentGeneration(generation)) {
+                        closeSocket(localSocket)
+                        break
+                    }
+
+                    failedAttempts = 0
+                    deviceState.isConnected.value = true
+                    deviceState.isConnecting.value = false
+                    lastConnectedTime = System.currentTimeMillis()
+                    // Force EQ/NC re-push on every (re)connect: the send
+                    // dedup would otherwise swallow it after an SPP drop.
+                    lastSentEq = null
+                    lastSentNcMode = null
+                    Log.i(TAG, "Connected to Galaxy Buds.")
+
+                    packetQueue.trySend(SppPacketEncoder.buildPacket(0x26.toByte(), byteArrayOf()))
+                    disableHardwareAutoPause()
+
+                    readLoop(localSocket, generation)
+                    Log.i(TAG, "SPP link closed, will reconnect with backoff.")
+                } catch (e: CancellationException) {
+                    closeSocket(localSocket)
+                    throw e
+                } catch (e: SecurityException) {
+                    // Permission revoked mid-flight: retrying cannot fix it,
+                    // and isConnecting must not stay stuck true.
+                    Log.e(TAG, "Connection permission denied: ${e.message}")
+                    closeSocket(localSocket)
+                    break
                 } catch (e: IOException) {
-                    attempts++
                     Log.e(TAG, "Connection error: ${e.message}")
-                    closeSocket()
-                    if (attempts < 5) {
-                        kotlinx.coroutines.delay(2000)
-                    }
+                    closeSocket(localSocket)
+                } catch (e: Exception) {
+                    Log.e(TAG, "Connection failed: ${e.message}")
+                    closeSocket(localSocket)
                 }
-            }
-            
-            if (!connected) {
-                deviceState.isConnected.value = false
-                deviceState.isConnecting.value = false
-                deviceState.isSpatialActive.value = false
-                deviceState.reset()
-                return@launch
-            }
 
-            try {
-                deviceState.isConnected.value = true
-                deviceState.isConnecting.value = false
-                lastConnectedTime = System.currentTimeMillis()
-                Log.i(TAG, "Connected to Galaxy Buds.")
+                if (!currentCoroutineContext().isActive || !isCurrentGeneration(generation)) break
 
-                packetQueue.trySend(SppPacketEncoder.buildPacket(0x26.toByte(), byteArrayOf()))
-                disableHardwareAutoPause()
-
-                val buffer = ByteArray(4096)
-                var index = 0
-                while (isActive) {
-                    val bytes = socket?.inputStream?.read(buffer, index, buffer.size - index) ?: -1
-                    if (bytes == -1) break
-                    index += bytes
-
-                    var processed = 0
-                    while (processed < index) {
-                        if (buffer[processed] != 0xFD.toByte()) {
-                            processed++
-                            continue
-                        }
-
-                        if (index - processed < 3) break
-
-                        val header = (buffer[processed + 1].toInt() and 0xFF) or ((buffer[processed + 2].toInt() and 0xFF) shl 8)
-                        val size = header and 0x3FF
-                        val payloadSize = maxOf(0, size - 3)
-                        val packetSize = 4 + size
-
-                        if (packetSize > 1024) {
-                            processed++
-                            continue
-                        }
-
-                        if (index - processed < packetSize) break
-
-                        if (buffer[processed + packetSize - 1] != 0xDD.toByte()) {
-                            processed++
-                            continue
-                        }
-
-                        val msgId = buffer[processed + 3]
-                        val payload = buffer.copyOfRange(processed + 4, processed + 4 + payloadSize)
-                        
-                        packetParser.parsePacket(msgId, payload, payloadSize)
-
-                        processed += packetSize
-                    }
-
-                    if (processed > 0) {
-                        val remaining = index - processed
-                        System.arraycopy(buffer, processed, buffer, 0, remaining)
-                        index = remaining
-                    }
+                failedAttempts++
+                if (isCurrentGeneration(generation)) {
+                    deviceState.isConnected.value = false
+                    deviceState.isSpatialActive.value = false
+                    deviceState.reset()
+                    // reset() clears isConnecting; we are still trying.
+                    deviceState.isConnecting.value = true
                 }
-            } catch (e: IOException) {
-                Log.e(TAG, "Connection read error: ${e.message}")
-            } finally {
+                val backoffMs = ReconnectBackoff.delayMsForAttempt(failedAttempts)
+                Log.i(TAG, "Reconnecting in ${backoffMs}ms (attempt $failedAttempts).")
+                delay(backoffMs)
+            }
+        } finally {
+            // Only the current generation may clear shared state. A stale
+            // job finishing late must not touch a newer connection.
+            if (isCurrentGeneration(generation)) {
                 closeSocket()
                 deviceState.isConnected.value = false
                 deviceState.isConnecting.value = false
@@ -400,7 +445,79 @@ class BudsController(
         }
     }
 
+    private fun readLoop(localSocket: BluetoothSocket, generation: Long) {
+        val buffer = ByteArray(4096)
+        var index = 0
+        while (isCurrentGeneration(generation)) {
+            val bytes = localSocket.inputStream.read(buffer, index, buffer.size - index)
+            if (bytes == -1) break
+            index += bytes
+
+            var processed = 0
+            while (processed < index) {
+                if (buffer[processed] != 0xFD.toByte()) {
+                    processed++
+                    continue
+                }
+
+                if (index - processed < 3) break
+
+                val header = (buffer[processed + 1].toInt() and 0xFF) or ((buffer[processed + 2].toInt() and 0xFF) shl 8)
+                val size = header and 0x3FF
+                val payloadSize = maxOf(0, size - 3)
+                val packetSize = 4 + size
+
+                if (packetSize > 1024) {
+                    processed++
+                    continue
+                }
+
+                if (index - processed < packetSize) break
+
+                if (buffer[processed + packetSize - 1] != 0xDD.toByte()) {
+                    processed++
+                    continue
+                }
+
+                val msgId = buffer[processed + 3]
+                val payload = buffer.copyOfRange(processed + 4, processed + 4 + payloadSize)
+
+                packetParser.parsePacket(msgId, payload, payloadSize)
+
+                processed += packetSize
+            }
+
+            if (processed > 0) {
+                val remaining = index - processed
+                System.arraycopy(buffer, processed, buffer, 0, remaining)
+                index = remaining
+            }
+        }
+    }
+
+    /**
+     * ACL link went away (buds in case / out of range). Stop the reconnect
+     * loop instead of hammering RFCOMM, but keep the service alive: the
+     * next ACL_CONNECTED starts auto-connect again.
+     */
+    fun onAclDisconnected() {
+        connectionGeneration.incrementAndGet()
+        connectionJob?.cancel()
+        connectionJob = null
+        closeSocket()
+        deviceState.isConnected.value = false
+        deviceState.isConnecting.value = false
+        deviceState.isSpatialActive.value = false
+        deviceState.reset()
+        lastSentEq = null
+        lastSentNcMode = null
+        Log.i(TAG, "ACL disconnected; reconnect loop stopped, waiting for next ACL connect.")
+    }
+
     fun disconnect(forget: Boolean = false) {
+        // Bump the generation first so the cancelled job's finally-block
+        // cannot clear state belonging to a later connection.
+        connectionGeneration.incrementAndGet()
         if (forget) {
             val mac = deviceState.savedDeviceMac.value
             if (mac != null) {
@@ -416,6 +533,7 @@ class BudsController(
         synchronized(spatialConsumers) { spatialConsumers.clear() }
         stopSpatialSensor()
         connectionJob?.cancel()
+        connectionJob = null
         closeSocket()
         deviceState.isConnected.value = false
         deviceState.isConnecting.value = false
@@ -425,13 +543,18 @@ class BudsController(
         lastSentNcMode = null
     }
 
-    private fun closeSocket() {
+    /** Close [toClose] (default: the shared socket); only clear the field if it still holds it. */
+    private fun closeSocket(toClose: BluetoothSocket? = socket) {
         try {
-            socket?.close()
+            toClose?.close()
         } catch (e: IOException) {
             Log.e(TAG, "Error closing socket: ${e.message}")
+        } catch (e: Exception) {
+            Log.e(TAG, "Error closing socket: ${e.message}")
         }
-        socket = null
+        if (socket === toClose) {
+            socket = null
+        }
     }
 
     fun sendEqualizer(preset: EqPreset?) {
@@ -483,6 +606,23 @@ class BudsController(
         deviceState.customEqBands1.value = settingsRepo.getCustomEqBands(mac, 1)
         deviceState.customEqBands2.value = settingsRepo.getCustomEqBands(mac, 2)
         deviceState.customEqBands3.value = settingsRepo.getCustomEqBands(mac, 3)
+        deviceState.frankenDrive.value = settingsRepo.getFrankenDrive(mac)
+    }
+
+    /**
+     * Persist FrankenDrive settings and, if FrankenDrive is the EQ currently
+     * on the buds, immediately re-send its computed 9-band curve over SPP.
+     * Selecting the preset itself is the caller's job (setManualPreset /
+     * sendEqualizer), so an active rule is never overridden from here.
+     */
+    fun setFrankenDrive(settings: FrankenDriveSettings) {
+        val clamped = settings.clamped()
+        if (clamped == deviceState.frankenDrive.value && lastSentEq == EqPreset.FRANKEN_DRIVE) return
+        deviceState.frankenDrive.value = clamped
+        settingsRepo.saveFrankenDrive(deviceState.savedDeviceMac.value, clamped)
+        if (lastSentEq == EqPreset.FRANKEN_DRIVE) {
+            sendCustomEqualizerBands(EqPreset.FRANKEN_DRIVE)
+        }
     }
 
     private fun sendCustomEqualizerBands(preset: EqPreset) {
@@ -492,6 +632,7 @@ class BudsController(
             EqPreset.CUSTOM_1 -> deviceState.customEqBands1.value
             EqPreset.CUSTOM_2 -> deviceState.customEqBands2.value
             EqPreset.CUSTOM_3 -> deviceState.customEqBands3.value
+            EqPreset.FRANKEN_DRIVE -> deviceState.frankenDrive.value.toBands()
             else -> return
         }
         val payload = SppPacketEncoder.buildCustomEqualizerPayload(bands)
