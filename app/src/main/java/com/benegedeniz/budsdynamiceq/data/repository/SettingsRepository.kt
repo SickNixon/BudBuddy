@@ -3,6 +3,7 @@ package com.benegedeniz.budsdynamiceq.data.repository
 import android.content.Context
 import android.content.SharedPreferences
 import com.benegedeniz.budsdynamiceq.bluetooth.BudsModel
+import com.benegedeniz.budsdynamiceq.data.model.FrankenDriveSettings
 
 class SettingsRepository(context: Context) {
     companion object {
@@ -34,6 +35,7 @@ class SettingsRepository(context: Context) {
             .remove(customEqKey(mac, 1))
             .remove(customEqKey(mac, 2))
             .remove(customEqKey(mac, 3))
+            .remove(frankenDriveKey(mac))
             .apply()
     }
 
@@ -47,6 +49,22 @@ class SettingsRepository(context: Context) {
         prefs.edit()
             .putString(customEqKey(mac, slotIndex), com.benegedeniz.budsdynamiceq.data.model.CustomEqualizer.serialize(bands))
             .apply()
+    }
+
+    fun getFrankenDrive(mac: String?): FrankenDriveSettings {
+        val raw = prefs.getString(frankenDriveKey(mac), null)
+            ?: mac?.let { prefs.getString(frankenDriveKey(null), null) }
+        return FrankenDriveSettings.parseStored(raw)
+    }
+
+    fun saveFrankenDrive(mac: String?, settings: FrankenDriveSettings) {
+        prefs.edit()
+            .putString(frankenDriveKey(mac), settings.serialize())
+            .apply()
+    }
+
+    private fun frankenDriveKey(mac: String?): String {
+        return if (mac.isNullOrBlank()) "franken_drive" else "franken_drive_$mac"
     }
 
     private fun customEqKey(mac: String?, slotIndex: Int): String {
